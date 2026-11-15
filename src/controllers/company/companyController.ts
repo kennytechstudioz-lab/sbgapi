@@ -27,18 +27,42 @@ export const updateCompany = async (
   res: Response
 ): Promise<void> => {
   try {
-    if (req.body.id) {
-      const company = await Company.findByIdAndUpdate(req.body.id, req.body, {
+    if (req.body.operationEmails !== undefined) {
+      if (typeof req.body.operationEmails === 'string') {
+        try {
+          req.body.operationEmails = JSON.parse(req.body.operationEmails)
+        } catch (e) {
+          req.body.operationEmails = req.body.operationEmails
+            .split(',')
+            .map((s: string) => s.trim())
+            .filter(Boolean)
+        }
+      }
+      if (!Array.isArray(req.body.operationEmails)) {
+        req.body.operationEmails = []
+      }
+    }
+
+    const existingCompany = await Company.findOne()
+    const targetId = req.body.id || req.body._id || existingCompany?._id
+
+    const updateData = { ...req.body }
+    delete updateData.id
+    delete updateData._id
+
+    if (targetId) {
+      const company = await Company.findByIdAndUpdate(targetId, updateData, {
         upsert: true,
         new: true,
       })
-      res.status(200).json({ company })
+      res.status(200).json({ company, message: 'Company updated successfully' })
     } else {
-      const company = await Company.create(req.body)
-      res.status(200).json({ company })
+      const company = await Company.create(updateData)
+      res.status(200).json({ company, message: 'Company created successfully' })
     }
   } catch (error) {
     console.log(error)
+    handleError(res, undefined, undefined, error)
   }
 }
 

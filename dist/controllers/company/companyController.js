@@ -23,20 +23,42 @@ const mortalityModel_1 = require("../../models/mortalityModel");
 const operationModel_1 = require("../../models/operationModel");
 const updateCompany = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
     try {
-        if (req.body.id) {
-            const company = yield companyModel_1.Company.findByIdAndUpdate(req.body.id, req.body, {
+        if (req.body.operationEmails !== undefined) {
+            if (typeof req.body.operationEmails === 'string') {
+                try {
+                    req.body.operationEmails = JSON.parse(req.body.operationEmails);
+                }
+                catch (e) {
+                    req.body.operationEmails = req.body.operationEmails
+                        .split(',')
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                }
+            }
+            if (!Array.isArray(req.body.operationEmails)) {
+                req.body.operationEmails = [];
+            }
+        }
+        const existingCompany = yield companyModel_1.Company.findOne();
+        const targetId = req.body.id || req.body._id || (existingCompany === null || existingCompany === void 0 ? void 0 : existingCompany._id);
+        const updateData = Object.assign({}, req.body);
+        delete updateData.id;
+        delete updateData._id;
+        if (targetId) {
+            const company = yield companyModel_1.Company.findByIdAndUpdate(targetId, updateData, {
                 upsert: true,
                 new: true,
             });
-            res.status(200).json({ company });
+            res.status(200).json({ company, message: 'Company updated successfully' });
         }
         else {
-            const company = yield companyModel_1.Company.create(req.body);
-            res.status(200).json({ company });
+            const company = yield companyModel_1.Company.create(updateData);
+            res.status(200).json({ company, message: 'Company created successfully' });
         }
     }
     catch (error) {
         console.log(error);
+        (0, errorHandler_1.handleError)(res, undefined, undefined, error);
     }
 });
 exports.updateCompany = updateCompany;

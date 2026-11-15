@@ -64,6 +64,7 @@ const CompanySchema = new mongoose_1.Schema({
     allowApplicant: { type: Boolean, default: false },
     authCode: { type: String, default: '000000' },
     rate: { type: Number, default: 0 },
+    operationEmails: { type: [String], default: [] },
     createdAt: { type: Date, default: Date.now },
 }, {
     timestamps: true,

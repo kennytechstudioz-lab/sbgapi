@@ -7,13 +7,19 @@ import {
     searchOperations, 
     updateOperation,
     deleteOperation,
-    getPerformanceSummary 
+    getPerformanceSummary,
+    sendOperationsReport,
+    getReportHistory,
+    deleteReportHistory
 } from '../controllers/operationController'
 
 const upload = multer()
 
 const router = express.Router()
 
+router.route('/send-report').post(upload.any(), sendOperationsReport).get(sendOperationsReport)
+router.route('/reports').get(getReportHistory)
+router.route('/reports/:id').delete(deleteReportHistory)
 router.route('/search').get(searchOperations)
 router.route('/performance-summary').get(getPerformanceSummary)
 router.route('/:id').get(getOperation).patch(upload.any(), updateOperation).delete(deleteOperation)
