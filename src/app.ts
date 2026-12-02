@@ -1,3 +1,4 @@
+import './utils/nodeCompat'
 import express, { Application, RequestHandler } from 'express'
 import http from 'http'
 import { Server } from 'socket.io'

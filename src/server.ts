@@ -1,3 +1,4 @@
+import './utils/nodeCompat'
 import dotenv from 'dotenv'
 import { server } from './app'
 import connectDB from './database/connection'
