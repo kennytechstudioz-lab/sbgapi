@@ -9,6 +9,7 @@ import { User } from '../models/users/userModel'
 import { sendNotification } from '../utils/sendNotification'
 import { io } from '../app'
 import { Company } from '../models/company/companyModel'
+import { deductFromPenDistributions, restoreToPenDistributions } from '../utils/penDistribution'
 
 export const purchaseProducts = async (req: Request, res: Response) => {
   try {
@@ -230,6 +231,21 @@ export const createTrasanction = async (req: Request, res: Response) => {
           message: 'Some items could not be processed due to insufficient stock. Please refresh and try again.',
         })
       }
+
+      for (const cartItem of cartProducts) {
+        const parsedCartUnits = Number(cartItem.cartUnits) || 0
+        const parsedUnitPerPurchase = Number(cartItem.unitPerPurchase) || 1
+        const amountToDeduct = parsedCartUnits * parsedUnitPerPurchase
+        const deductions = await deductFromPenDistributions(
+          String(cartItem._id),
+          amountToDeduct,
+          cartItem.penId,
+          cartItem.pen
+        )
+        if (deductions.length > 0) {
+          cartItem.penDeductions = deductions
+        }
+      }
     }
     const sales = await Transaction.countDocuments()
     req.body.invoiceNumber = `SBG-${req.body.invoiceNumber}${sales + 1}`
@@ -318,6 +334,11 @@ export const massDeleteTrasanction = async (req: Request, res: Response) => {
           await Product.findByIdAndUpdate(cart._id, {
             $inc: { units: parsedCartUnits * parsedUnitPerPurchase },
           })
+          await restoreToPenDistributions(
+            String(cart._id),
+            parsedCartUnits * parsedUnitPerPurchase,
+            (cart as any).penDeductions
+          )
         }
       }
     }
@@ -360,6 +381,11 @@ export const deleteSingleTransaction = async (req: Request, res: Response) => {
         await Product.findByIdAndUpdate(cart._id, {
           $inc: { units: parsedCartUnits * parsedUnitPerPurchase },
         })
+        await restoreToPenDistributions(
+          String(cart._id),
+          parsedCartUnits * parsedUnitPerPurchase,
+          (cart as any).penDeductions
+        )
       }
     }
 
@@ -428,6 +454,11 @@ export const updateTransaction = async (req: Request, res: Response) => {
             await Product.findByIdAndUpdate(newItem._id, {
               $inc: { units: amountChange },
             })
+            if (amountChange < 0) {
+              await deductFromPenDistributions(String(newItem._id), Math.abs(amountChange), newItem.penId, newItem.pen)
+            } else if (amountChange > 0) {
+              await restoreToPenDistributions(String(newItem._id), amountChange, (oldItem as any).penDeductions)
+            }
           }
         }
       }
@@ -528,6 +559,23 @@ export const updateTransaction = async (req: Request, res: Response) => {
                 'Some items could not be deducted due to concurrent inventory changes. Please refresh and try again.',
             })
           }
+
+          const updatedCartItems = cartItems.map((item: any) => ({ ...item }))
+          for (const cartItem of updatedCartItems) {
+            const parsedCartUnits = Number(cartItem.cartUnits) || 0
+            const parsedUnitPerPurchase = Number(cartItem.unitPerPurchase) || 1
+            const amountToDeduct = parsedCartUnits * parsedUnitPerPurchase
+            const deductions = await deductFromPenDistributions(
+              String(cartItem._id),
+              amountToDeduct,
+              cartItem.penId,
+              cartItem.pen
+            )
+            if (deductions.length > 0) {
+              cartItem.penDeductions = deductions
+            }
+          }
+          req.body.cartProducts = updatedCartItems
         }
       } else {
         // Reversing from approved to pending: restore the units back to stock
@@ -539,6 +587,11 @@ export const updateTransaction = async (req: Request, res: Response) => {
           await Product.findByIdAndUpdate(item._id, {
             $inc: { units: amountToRestore },
           })
+          await restoreToPenDistributions(
+            String(item._id),
+            amountToRestore,
+            (item as any).penDeductions
+          )
         }
       }
     }

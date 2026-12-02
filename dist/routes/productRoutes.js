@@ -23,5 +23,6 @@ router
     .patch(upload.any(), productController_1.updateProduct)
     .delete(productController_1.deleteProduct);
 router.route('/:id/transfer').patch(upload.any(), productController_1.transferLivestock);
+router.route('/:id/pen-quantity').patch(upload.any(), productController_1.updatePenQuantity);
 router.route('/').get(productController_1.getProducts).post(upload.any(), productController_1.createProduct);
 exports.default = router;

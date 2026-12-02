@@ -8,14 +8,19 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
         step((generator = generator.apply(thisArg, _arguments || [])).next());
     });
 };
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.transferLivestock = exports.getProductStocks = exports.deleteProductStocking = exports.updateProductStock = exports.postProductStock = exports.searchProducts = exports.deleteProduct = exports.getProducts = exports.updateProduct = exports.getAProduct = exports.createProduct = void 0;
+exports.updatePenQuantity = exports.transferLivestock = exports.getProductStocks = exports.deleteProductStocking = exports.updateProductStock = exports.postProductStock = exports.searchProducts = exports.deleteProduct = exports.getProducts = exports.updateProduct = exports.getAProduct = exports.createProduct = void 0;
 const productModel_1 = require("../models/productModel");
 const query_1 = require("../utils/query");
 const fileUpload_1 = require("../utils/fileUpload");
 const errorHandler_1 = require("../utils/errorHandler");
 const app_1 = require("../app");
 const body_1 = require("../utils/body");
+const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
+const userModel_1 = require("../models/users/userModel");
 const createProduct = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
     try {
         const uploadedFiles = yield (0, fileUpload_1.uploadFilesToS3)(req);
@@ -361,3 +366,106 @@ const transferLivestock = (req, res) => __awaiter(void 0, void 0, void 0, functi
     }
 });
 exports.transferLivestock = transferLivestock;
+const updatePenQuantity = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    try {
+        // 1. Authenticate & enforce CEO or Director role
+        const authHeader = req.headers.authorization;
+        if (!authHeader || !authHeader.startsWith('Bearer ')) {
+            res.status(401).json({ message: 'Unauthorized: Please sign in again.' });
+            return;
+        }
+        const token = authHeader.split(' ')[1];
+        let decoded;
+        try {
+            decoded = jsonwebtoken_1.default.verify(token, process.env.JWT_SECRET || '');
+        }
+        catch (_a) {
+            res.status(401).json({ message: 'Invalid or expired session token.' });
+            return;
+        }
+        const caller = (decoded === null || decoded === void 0 ? void 0 : decoded.userId) ? yield userModel_1.User.findById(decoded.userId).select('-password') : null;
+        if (!caller) {
+            res.status(401).json({ message: 'User not found.' });
+            return;
+        }
+        const roleText = `${caller.staffPositions || ''},${caller.roles || ''}`.toLowerCase();
+        const isAuthorized = roleText.includes('ceo') || roleText.includes('director');
+        if (!isAuthorized) {
+            res.status(403).json({
+                message: 'Access Denied: Only CEO or Director can edit pen quantities.',
+            });
+            return;
+        }
+        // 2. Validate payload
+        const { penId, penName, newUnits, reason } = req.body;
+        const parsedNewUnits = Math.round(Number(newUnits));
+        if (isNaN(parsedNewUnits) || parsedNewUnits < 0) {
+            res.status(400).json({ message: 'Invalid quantity. Must be 0 or greater.' });
+            return;
+        }
+        if (!penId && !penName) {
+            res.status(400).json({ message: 'Pen identifier is required.' });
+            return;
+        }
+        const product = yield productModel_1.Product.findById(req.params.id);
+        if (!product) {
+            res.status(404).json({ message: 'Product not found.' });
+            return;
+        }
+        const dists = (product.penDistributions || []).map((d) => typeof d.toObject === 'function' ? d.toObject() : Object.assign({}, d));
+        const idx = dists.findIndex((d) => (penId && d.penId && String(d.penId) === String(penId)) ||
+            (penName && d.penName && String(d.penName).trim().toLowerCase() === String(penName).trim().toLowerCase()));
+        const oldPenUnits = idx >= 0 ? Math.round(Number(dists[idx].units) || 0) : 0;
+        const diff = parsedNewUnits - oldPenUnits;
+        if (idx >= 0) {
+            if (parsedNewUnits === 0) {
+                dists.splice(idx, 1);
+            }
+            else {
+                dists[idx] = Object.assign(Object.assign({}, dists[idx]), { units: parsedNewUnits });
+            }
+        }
+        else if (parsedNewUnits > 0) {
+            dists.push({
+                penId: penId ? String(penId) : '',
+                penName: penName ? String(penName) : '',
+                units: parsedNewUnits,
+            });
+        }
+        const distributedSum = dists.reduce((sum, d) => sum + Math.round(Number(d.units) || 0), 0);
+        const nextGlobalUnits = Math.max(distributedSum, Math.max(0, Math.round((Number(product.units) || 0) + diff)));
+        const updatedProduct = yield productModel_1.Product.findByIdAndUpdate(product._id, {
+            $set: {
+                units: nextGlobalUnits,
+                penDistributions: dists,
+            },
+        }, { new: true });
+        // 3. Log audit trail entry in Stocking when quantity changed
+        if (diff !== 0) {
+            yield productModel_1.Stocking.create({
+                staffName: caller.fullName || caller.username || 'CEO/Director',
+                name: product.name,
+                picture: product.picture,
+                reason: (reason && String(reason).trim()) ||
+                    `Emergency pen quantity correction in ${penName || penId} (${oldPenUnits} → ${parsedNewUnits})`,
+                units: Math.abs(diff),
+                productId: product._id.toString(),
+                amount: 0,
+                isProfit: diff > 0,
+                pen: penName || '',
+                purchaseUnit: product.purchaseUnit,
+                unitPerPurchase: product.unitPerPurchase || 1,
+            });
+        }
+        app_1.io.emit('stock_update', { products: yield productModel_1.Product.find() });
+        res.status(200).json({
+            message: `${product.name} quantity in ${penName || 'pen'} updated successfully.`,
+            updatedProducts: updatedProduct ? [updatedProduct] : [],
+            product: updatedProduct,
+        });
+    }
+    catch (error) {
+        (0, errorHandler_1.handleError)(res, undefined, undefined, error);
+    }
+});
+exports.updatePenQuantity = updatePenQuantity;

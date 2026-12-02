@@ -5,6 +5,8 @@ import { uploadFilesToS3 } from '../utils/fileUpload'
 import { handleError } from '../utils/errorHandler'
 import { io } from '../app'
 import { parseJsonFields } from '../utils/body'
+import jwt from 'jsonwebtoken'
+import { User } from '../models/users/userModel'
 
 export const createProduct = async (
   req: Request,
@@ -394,6 +396,136 @@ export const transferLivestock = async (req: Request, res: Response): Promise<vo
     res.status(200).json({
       message: 'Livestock transferred successfully',
       updatedProducts: returnProducts
+    })
+  } catch (error: any) {
+    handleError(res, undefined, undefined, error)
+  }
+}
+
+export const updatePenQuantity = async (req: Request, res: Response): Promise<void> => {
+  try {
+    // 1. Authenticate & enforce CEO or Director role
+    const authHeader = req.headers.authorization
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ message: 'Unauthorized: Please sign in again.' })
+      return
+    }
+
+    const token = authHeader.split(' ')[1]
+    let decoded: { userId?: string }
+    try {
+      decoded = jwt.verify(token, process.env.JWT_SECRET || '') as { userId?: string }
+    } catch {
+      res.status(401).json({ message: 'Invalid or expired session token.' })
+      return
+    }
+
+    const caller = decoded?.userId ? await User.findById(decoded.userId).select('-password') : null
+    if (!caller) {
+      res.status(401).json({ message: 'User not found.' })
+      return
+    }
+
+    const roleText = `${caller.staffPositions || ''},${(caller as any).roles || ''}`.toLowerCase()
+    const isAuthorized = roleText.includes('ceo') || roleText.includes('director')
+    if (!isAuthorized) {
+      res.status(403).json({
+        message: 'Access Denied: Only CEO or Director can edit pen quantities.',
+      })
+      return
+    }
+
+    // 2. Validate payload
+    const { penId, penName, newUnits, reason } = req.body
+    const parsedNewUnits = Math.round(Number(newUnits))
+    if (isNaN(parsedNewUnits) || parsedNewUnits < 0) {
+      res.status(400).json({ message: 'Invalid quantity. Must be 0 or greater.' })
+      return
+    }
+
+    if (!penId && !penName) {
+      res.status(400).json({ message: 'Pen identifier is required.' })
+      return
+    }
+
+    const product = await Product.findById(req.params.id)
+    if (!product) {
+      res.status(404).json({ message: 'Product not found.' })
+      return
+    }
+
+    const dists = (product.penDistributions || []).map((d: any) =>
+      typeof d.toObject === 'function' ? d.toObject() : { ...d }
+    )
+
+    const idx = dists.findIndex(
+      (d: any) =>
+        (penId && d.penId && String(d.penId) === String(penId)) ||
+        (penName && d.penName && String(d.penName).trim().toLowerCase() === String(penName).trim().toLowerCase())
+    )
+
+    const oldPenUnits = idx >= 0 ? Math.round(Number(dists[idx].units) || 0) : 0
+    const diff = parsedNewUnits - oldPenUnits
+
+    if (idx >= 0) {
+      if (parsedNewUnits === 0) {
+        dists.splice(idx, 1)
+      } else {
+        dists[idx] = {
+          ...dists[idx],
+          units: parsedNewUnits,
+        }
+      }
+    } else if (parsedNewUnits > 0) {
+      dists.push({
+        penId: penId ? String(penId) : '',
+        penName: penName ? String(penName) : '',
+        units: parsedNewUnits,
+      })
+    }
+
+    const distributedSum = dists.reduce((sum: number, d: any) => sum + Math.round(Number(d.units) || 0), 0)
+    const nextGlobalUnits = Math.max(
+      distributedSum,
+      Math.max(0, Math.round((Number(product.units) || 0) + diff))
+    )
+
+    const updatedProduct = await Product.findByIdAndUpdate(
+      product._id,
+      {
+        $set: {
+          units: nextGlobalUnits,
+          penDistributions: dists,
+        },
+      },
+      { new: true }
+    )
+
+    // 3. Log audit trail entry in Stocking when quantity changed
+    if (diff !== 0) {
+      await Stocking.create({
+        staffName: caller.fullName || caller.username || 'CEO/Director',
+        name: product.name,
+        picture: product.picture,
+        reason:
+          (reason && String(reason).trim()) ||
+          `Emergency pen quantity correction in ${penName || penId} (${oldPenUnits} → ${parsedNewUnits})`,
+        units: Math.abs(diff),
+        productId: product._id.toString(),
+        amount: 0,
+        isProfit: diff > 0,
+        pen: penName || '',
+        purchaseUnit: product.purchaseUnit,
+        unitPerPurchase: product.unitPerPurchase || 1,
+      })
+    }
+
+    io.emit('stock_update', { products: await Product.find() })
+
+    res.status(200).json({
+      message: `${product.name} quantity in ${penName || 'pen'} updated successfully.`,
+      updatedProducts: updatedProduct ? [updatedProduct] : [],
+      product: updatedProduct,
     })
   } catch (error: any) {
     handleError(res, undefined, undefined, error)

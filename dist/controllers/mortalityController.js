@@ -17,6 +17,7 @@ const mortalityModel_1 = require("../models/mortalityModel");
 const productModel_1 = require("../models/productModel");
 const operationModel_1 = require("../models/operationModel");
 const app_1 = require("../app");
+const penDistribution_1 = require("../utils/penDistribution");
 const createMortality = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
     try {
         const uploadedFiles = yield (0, fileUpload_1.uploadFilesToS3)(req);
@@ -64,6 +65,9 @@ const createMortality = (req, res) => __awaiter(void 0, void 0, void 0, function
                 return res.status(400).json({
                     message: `Insufficient stock. Current stock: ${livestock.units}, Mortality: ${quantity}`
                 });
+            }
+            if (isEggProduct && req.body.pen && req.body.pen !== 'No Pen Assigned') {
+                yield (0, penDistribution_1.adjustPenDistribution)(productId, undefined, req.body.pen, -quantity);
             }
         }
         // Cracks Product Logic: if the product name includes 'egg', track cracked eggs
@@ -163,6 +167,9 @@ const updateMortality = (req, res) => __awaiter(void 0, void 0, void 0, function
                             return res.status(400).json({ message: 'Insufficient stock' });
                         }
                         yield productModel_1.Product.updateOne(Object.assign({ _id: productId }, (diff < 0 ? { units: { $gte: Math.abs(diff) } } : {})), { $inc: { units: diff } });
+                        if (isEggProduct && staffPen && staffPen !== 'No Pen Assigned') {
+                            yield (0, penDistribution_1.adjustPenDistribution)(productId, undefined, staffPen, diff);
+                        }
                     }
                 }
             }

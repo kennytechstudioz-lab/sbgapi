@@ -54,7 +54,7 @@ const OperationSchema = new mongoose_1.Schema({
     staffName: { type: String },
     userId: { type: String },
     type: { type: String },
-    createdAt: { type: Date },
+    createdAt: { type: Date, default: Date.now },
 }, {
     timestamps: { createdAt: false, updatedAt: true },
 });

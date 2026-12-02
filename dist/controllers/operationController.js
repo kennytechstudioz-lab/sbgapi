@@ -25,6 +25,7 @@ const companyModel_1 = require("../models/company/companyModel");
 const operationReportModel_1 = require("../models/operationReportModel");
 const exceljs_1 = __importDefault(require("exceljs"));
 const nodemailer_1 = __importDefault(require("nodemailer"));
+const penDistribution_1 = require("../utils/penDistribution");
 const getPerformanceSummary = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
     try {
         const { dateFrom, dateTo } = req.query;
@@ -108,6 +109,11 @@ const getPerformanceSummary = (req, res) => __awaiter(void 0, void 0, void 0, fu
     }
 });
 exports.getPerformanceSummary = getPerformanceSummary;
+const sanitizeProductionData = (productionData) => {
+    if (!Array.isArray(productionData))
+        return [];
+    return productionData.map((entry) => (Object.assign(Object.assign({}, entry), { units: Math.max(0, Math.round(Number(entry.units) || 0)) })));
+};
 const createOperation = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
     var _a, _b;
     try {
@@ -117,51 +123,60 @@ const createOperation = (req, res) => __awaiter(void 0, void 0, void 0, function
         });
         const data = Array.isArray(req.body) ? req.body : [req.body];
         for (const item of data) {
-            // Automatically set type from product type if not provided
-            if (item.productId && !item.type) {
-                const pro = yield productModel_1.Product.findById(item.productId);
-                if (pro)
+            if (!item.createdAt) {
+                item.createdAt = new Date();
+            }
+            if (Array.isArray(item.productionData)) {
+                item.productionData = sanitizeProductionData(item.productionData);
+            }
+            const pro = item.productId ? yield productModel_1.Product.findById(item.productId) : null;
+            if (pro) {
+                if (!item.type)
                     item.type = pro.type;
+                item.unitPerPurchase = Number(pro.unitPerPurchase) || 1;
+                if (!item.unitName && pro.purchaseUnit && !pro.name.toLowerCase().includes('manure')) {
+                    item.unitName = pro.purchaseUnit;
+                }
             }
             yield operationModel_1.Operation.create(item);
             // If a product is linked, sum production units and add to stock
-            if (item.productId) {
+            if (item.productId && pro) {
                 const productionData = item.productionData || [];
-                const totalUnits = productionData.reduce((sum, entry) => sum + Number(entry.units || 0), 0) + Number(item.quantity || 0);
+                const totalUnits = productionData.reduce((sum, entry) => sum + Math.round(Number(entry.units || 0)), 0) + Number(item.quantity || 0);
                 if (totalUnits > 0) {
-                    const pro = yield productModel_1.Product.findById(item.productId);
-                    if (pro) {
-                        // 1) Update base product stock
-                        yield productModel_1.Product.findByIdAndUpdate(item.productId, {
-                            $inc: { units: totalUnits },
-                        });
-                        // 2) Specialized Manure Bag Handling
-                        if (((_a = item.productName) === null || _a === void 0 ? void 0 : _a.toLowerCase().includes('manure')) && ((_b = item.unitName) === null || _b === void 0 ? void 0 : _b.toLowerCase().includes('bag'))) {
-                            const bagName = `${item.unitName} of ${item.productName}`;
-                            const emptyBag = yield productModel_1.Product.findOne({ name: bagName });
-                            if (emptyBag) {
-                                yield productModel_1.Product.findByIdAndUpdate(emptyBag._id, {
-                                    $inc: { units: Number(item.quantity) },
-                                    picture: pro.picture,
-                                    costPrice: pro.costPrice,
-                                    price: pro.price,
-                                });
-                            }
-                            else {
-                                yield productModel_1.Product.create({
-                                    name: bagName,
-                                    pId: pro._id,
-                                    units: Number(item.quantity),
-                                    unitPerPurchase: 1,
-                                    type: 'General',
-                                    isBuyable: true,
-                                    isProducing: false,
-                                    picture: pro.picture,
-                                    purchaseUnit: item.unitName,
-                                    costPrice: pro.costPrice,
-                                    price: pro.price,
-                                });
-                            }
+                    // 1) Update base product stock & pen distribution
+                    yield productModel_1.Product.findByIdAndUpdate(item.productId, {
+                        $inc: { units: totalUnits },
+                    });
+                    if (item.penId || item.pen) {
+                        yield (0, penDistribution_1.adjustPenDistribution)(item.productId, item.penId, item.pen, totalUnits);
+                    }
+                    // 2) Specialized Manure Bag Handling
+                    if (((_a = item.productName) === null || _a === void 0 ? void 0 : _a.toLowerCase().includes('manure')) && ((_b = item.unitName) === null || _b === void 0 ? void 0 : _b.toLowerCase().includes('bag'))) {
+                        const bagName = `${item.unitName} of ${item.productName}`;
+                        const emptyBag = yield productModel_1.Product.findOne({ name: bagName });
+                        if (emptyBag) {
+                            yield productModel_1.Product.findByIdAndUpdate(emptyBag._id, {
+                                $inc: { units: Number(item.quantity) },
+                                picture: pro.picture,
+                                costPrice: pro.costPrice,
+                                price: pro.price,
+                            });
+                        }
+                        else {
+                            yield productModel_1.Product.create({
+                                name: bagName,
+                                pId: pro._id,
+                                units: Number(item.quantity),
+                                unitPerPurchase: 1,
+                                type: 'General',
+                                isBuyable: true,
+                                isProducing: false,
+                                picture: pro.picture,
+                                purchaseUnit: item.unitName,
+                                costPrice: pro.costPrice,
+                                price: pro.price,
+                            });
                         }
                     }
                 }
@@ -203,13 +218,19 @@ const updateOperation = (req, res) => __awaiter(void 0, void 0, void 0, function
         if (!oldOperation) {
             return res.status(404).json({ message: 'Operation not found' });
         }
+        if (req.body.createdAt === null || req.body.createdAt === '') {
+            delete req.body.createdAt;
+        }
+        if (Array.isArray(req.body.productionData)) {
+            req.body.productionData = sanitizeProductionData(req.body.productionData);
+        }
         // Sync inventory if production units changed
         if (oldOperation.productId && (req.body.productionData || req.body.quantity !== undefined)) {
             const oldProductionData = oldOperation.productionData || [];
             const oldTotalUnits = oldProductionData.reduce((sum, entry) => sum + Number(entry.units || 0), 0) + Number(oldOperation.quantity || 0);
             const newProductionData = req.body.productionData || oldOperation.productionData || [];
-            const newTotalUnits = newProductionData.reduce((sum, entry) => sum + Number(entry.units || 0), 0) + Number(req.body.quantity !== undefined ? req.body.quantity : oldOperation.quantity || 0);
-            const diff = newTotalUnits - oldTotalUnits;
+            const newTotalUnits = newProductionData.reduce((sum, entry) => sum + Math.round(Number(entry.units || 0)), 0) + Number(req.body.quantity !== undefined ? req.body.quantity : oldOperation.quantity || 0);
+            const diff = Math.round((newTotalUnits - oldTotalUnits) * 1000) / 1000;
             if (diff !== 0) {
                 const pro = yield productModel_1.Product.findById(oldOperation.productId);
                 if (pro) {
@@ -222,6 +243,9 @@ const updateOperation = (req, res) => __awaiter(void 0, void 0, void 0, function
                     yield productModel_1.Product.findByIdAndUpdate(oldOperation.productId, {
                         $inc: { units: diff },
                     });
+                    if (oldOperation.penId || oldOperation.pen) {
+                        yield (0, penDistribution_1.adjustPenDistribution)(oldOperation.productId, oldOperation.penId, oldOperation.pen, diff);
+                    }
                     // Specialized Manure Bag Handling
                     if (((_a = oldOperation.productName) === null || _a === void 0 ? void 0 : _a.toLowerCase().includes('manure')) && ((_b = oldOperation.unitName) === null || _b === void 0 ? void 0 : _b.toLowerCase().includes('bag'))) {
                         const bagName = `${oldOperation.unitName} of ${oldOperation.productName}`;
@@ -280,10 +304,13 @@ const deleteOperation = (req, res) => __awaiter(void 0, void 0, void 0, function
             const productionData = item.productionData || [];
             const totalUnits = productionData.reduce((sum, entry) => sum + Number(entry.units || 0), 0) + Number(item.quantity || 0);
             if (totalUnits > 0) {
-                // Decrement product stock
+                // Decrement product stock & pen distribution
                 yield productModel_1.Product.findByIdAndUpdate(item.productId, {
                     $inc: { units: -totalUnits },
                 });
+                if (item.penId || item.pen) {
+                    yield (0, penDistribution_1.adjustPenDistribution)(item.productId, item.penId, item.pen, -totalUnits);
+                }
                 // Specialized Manure Bag Handling
                 if (((_a = item.productName) === null || _a === void 0 ? void 0 : _a.toLowerCase().includes('manure')) && ((_b = item.unitName) === null || _b === void 0 ? void 0 : _b.toLowerCase().includes('bag'))) {
                     const bagName = `${item.unitName} of ${item.productName}`;
@@ -448,12 +475,28 @@ const sendOperationsReport = (req, res) => __awaiter(void 0, void 0, void 0, fun
             { header: 'Remarks', key: 'remark', width: 30 }
         ];
         productions.forEach((item, idx) => {
-            const breakdown = Array.isArray(item.productionData)
+            const uPP = Number(item.unitPerPurchase) || 1;
+            const hasProductionData = Array.isArray(item.productionData) && item.productionData.length > 0;
+            const breakdown = hasProductionData
                 ? item.productionData
-                    .filter((p) => p && p.units > 0)
-                    .map((p) => `${p.name}: ${p.units}`)
+                    .filter((p) => p && Number(p.units) > 0)
+                    .map((p) => {
+                    const units = Math.round(Number(p.units) || 0);
+                    if (uPP > 1) {
+                        const crates = Math.floor(units / uPP);
+                        const pieces = units % uPP;
+                        return `${p.name}: ${crates} ${item.unitName || 'Crate'} ${pieces} Pcs`;
+                    }
+                    return `${p.name}: ${units}`;
+                })
                     .join(', ')
                 : '-';
+            const totalUnits = hasProductionData
+                ? item.productionData.reduce((acc, p) => acc + Math.round(Number((p === null || p === void 0 ? void 0 : p.units) || 0)), 0) + Number(item.quantity || 0)
+                : Number(item.quantity || 0);
+            const formattedTotal = hasProductionData && uPP > 1
+                ? `${Math.floor(totalUnits / uPP)} ${item.unitName || 'Crate'} ${totalUnits % uPP} Pcs (${totalUnits} pcs)`
+                : totalUnits;
             prodSheet.addRow({
                 sn: idx + 1,
                 date: formatDateStr(item.createdAt),
@@ -462,7 +505,7 @@ const sendOperationsReport = (req, res) => __awaiter(void 0, void 0, void 0, fun
                 staffName: item.staffName || '-',
                 breakdown: breakdown || '-',
                 unitName: item.unitName || '-',
-                quantity: item.quantity || 0,
+                quantity: formattedTotal,
                 weight: item.weight || '-',
                 remark: item.remark || '-'
             });

@@ -6,6 +6,7 @@ import { IMortality, Mortality } from '../models/mortalityModel'
 import { Product } from '../models/productModel'
 import { Operation } from '../models/operationModel'
 import { io } from '../app'
+import { adjustPenDistribution } from '../utils/penDistribution'
 
 export const createMortality = async (
   req: Request,
@@ -71,6 +72,10 @@ export const createMortality = async (
         return res.status(400).json({
           message: `Insufficient stock. Current stock: ${livestock.units}, Mortality: ${quantity}`
         })
+      }
+
+      if (isEggProduct && req.body.pen && req.body.pen !== 'No Pen Assigned') {
+        await adjustPenDistribution(productId, undefined, req.body.pen, -quantity)
       }
     }
 
@@ -188,6 +193,9 @@ export const updateMortality = async (req: Request, res: Response) => {
               { _id: productId, ...(diff < 0 ? { units: { $gte: Math.abs(diff) } } : {}) },
               { $inc: { units: diff } }
             )
+            if (isEggProduct && staffPen && staffPen !== 'No Pen Assigned') {
+              await adjustPenDistribution(productId, undefined, staffPen, diff)
+            }
           }
         }
       }
