@@ -15,6 +15,7 @@ export interface IConsumption extends Document {
   pen: string
   staffName: string
   type: string
+  emptySackOperationId?: string
   createdAt: Date
 }
 
@@ -34,7 +35,8 @@ const ConsumptionSchema: Schema = new Schema(
     pen: { type: String },
     staffName: { type: String },
     type: { type: String },
-    createdAt: { type: Date },
+    emptySackOperationId: { type: String },
+    createdAt: { type: Date, default: Date.now },
   },
   {
     timestamps: { createdAt: false, updatedAt: true },

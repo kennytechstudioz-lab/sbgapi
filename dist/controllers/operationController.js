@@ -80,8 +80,10 @@ const getPerformanceSummary = (req, res) => __awaiter(void 0, void 0, void 0, fu
                 target.totalManure += Number(op.quantity || 0);
             }
         });
-        // Mix in Consumptions
+        // Mix in Feed Consumptions (only Feed generates empty bags)
         consumptions.forEach(c => {
+            if (c.type && c.type !== 'Feed')
+                return;
             const date = new Date(c.createdAt).toISOString().split('T')[0];
             const key = `${date}_${c.pen}`;
             if (summaryMap[key]) {

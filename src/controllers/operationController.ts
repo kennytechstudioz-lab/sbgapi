@@ -75,8 +75,9 @@ export const getPerformanceSummary = async (req: Request, res: Response) => {
             }
         })
 
-        // Mix in Consumptions
+        // Mix in Feed Consumptions (only Feed generates empty bags)
         consumptions.forEach(c => {
+            if (c.type && c.type !== 'Feed') return
             const date = new Date(c.createdAt as any).toISOString().split('T')[0]
             const key = `${date}_${c.pen}`
             

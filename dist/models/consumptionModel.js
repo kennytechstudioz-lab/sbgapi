@@ -50,7 +50,8 @@ const ConsumptionSchema = new mongoose_1.Schema({
     pen: { type: String },
     staffName: { type: String },
     type: { type: String },
-    createdAt: { type: Date },
+    emptySackOperationId: { type: String },
+    createdAt: { type: Date, default: Date.now },
 }, {
     timestamps: { createdAt: false, updatedAt: true },
 });

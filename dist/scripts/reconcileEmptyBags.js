@@ -17,6 +17,8 @@ const dotenv_1 = __importDefault(require("dotenv"));
 const productModel_1 = require("../models/productModel");
 const transactionModel_1 = require("../models/transactionModel");
 const consumptionModel_1 = require("../models/consumptionModel");
+const operationModel_1 = require("../models/operationModel");
+const emptySack_1 = require("../utils/emptySack");
 dotenv_1.default.config();
 const MONGO_URI = process.env.MONGO_URI_CLOUD || '';
 function reconcileEmptyBags() {
@@ -27,73 +29,81 @@ function reconcileEmptyBags() {
         }
         yield mongoose_1.default.connect(MONGO_URI);
         console.log('Connected to MongoDB');
-        // Find all feed products
         const feeds = yield productModel_1.Product.find({ type: 'Feed' });
         console.log(`Found ${feeds.length} feed products`);
+        if (feeds.length === 0) {
+            yield mongoose_1.default.disconnect();
+            return;
+        }
+        const emptySack = yield (0, emptySack_1.findOrCreateEmptySackProduct)(feeds[0]);
+        const emptySackId = emptySack._id.toString();
+        let totalExpectedBags = 0;
         for (const feed of feeds) {
             const feedId = feed._id.toString();
             const factor = feed.unitPerPurchase || 1;
-            console.log(`\nReconciling empty bags for: ${feed.name} (ID: ${feedId}, unitPerPurchase: ${factor})`);
-            // 1. Calculate Total Feed Consumed (in kg or base units)
             const consumptions = yield consumptionModel_1.Consumption.find({ feedId });
-            const totalConsumedWeight = consumptions.reduce((sum, c) => sum + Number(c.consumption || 0), 0);
-            const expectedEmptyBags = totalConsumedWeight / factor;
-            console.log(`- Total Feed Consumed: ${totalConsumedWeight} (Expected Empty Bags: ${expectedEmptyBags})`);
-            // 2. Find the corresponding Empty Bag product
-            const emptyBag = yield productModel_1.Product.findOne({ pId: feedId });
-            if (!emptyBag) {
-                console.log(`- No Empty Bag product found for this feed. Skipping.`);
-                continue;
-            }
-            const emptyBagId = emptyBag._id.toString();
-            // 3. Calculate Total Empty Bags Sold
-            const transactions = yield transactionModel_1.Transaction.find({
-                isProfit: true,
-                $or: [
-                    { 'cartProducts._id': emptyBagId },
-                    { 'product._id': emptyBagId }
-                ]
-            });
-            let totalSoldBags = 0;
-            transactions.forEach(t => {
-                // Check cartProducts
-                if (t.cartProducts && Array.isArray(t.cartProducts)) {
-                    t.cartProducts.forEach(p => {
-                        if (p._id.toString() === emptyBagId) {
-                            totalSoldBags += Number(p.cartUnits || 0);
-                        }
+            for (const c of consumptions) {
+                const bags = Math.round((Number(c.consumption || 0) / factor) * 1000) / 1000;
+                if (bags <= 0)
+                    continue;
+                totalExpectedBags += bags;
+                const existingOp = (c.emptySackOperationId ? yield operationModel_1.Operation.findById(c.emptySackOperationId) : null) ||
+                    (yield operationModel_1.Operation.findOne({ consumptionId: c._id.toString() }));
+                if (!existingOp) {
+                    const op = yield operationModel_1.Operation.create({
+                        operation: 'Production',
+                        productId: emptySackId,
+                        productName: emptySack.name,
+                        quantity: String(bags),
+                        unitName: emptySack.purchaseUnit || 'Piece',
+                        unitPerPurchase: 1,
+                        pen: c.pen || '',
+                        staffName: c.staffName || '',
+                        type: emptySack.type || 'General',
+                        remark: `Auto-produced from ${feed.name} consumption`,
+                        consumptionId: c._id.toString(),
+                        createdAt: c.createdAt || new Date(),
+                    });
+                    yield consumptionModel_1.Consumption.findByIdAndUpdate(c._id, {
+                        emptySackOperationId: op._id.toString(),
                     });
                 }
-                // Check legacy 'product' field
-                if (t.product && t.product._id && t.product._id.toString() === emptyBagId) {
-                    totalSoldBags += Number(t.product.cartUnits || 0);
-                }
-            });
-            console.log(`- Total Empty Bags Sold: ${totalSoldBags}`);
-            // 4. Compute Correct Stock
-            let correctStock = expectedEmptyBags - totalSoldBags;
-            if (correctStock < 0) {
-                console.warn(`- WARNING: Calculated stock is negative (${correctStock}). Setting to 0.`);
-                correctStock = 0;
-            }
-            // Round to 2 decimal places for cleaner stock view
-            correctStock = Math.round(correctStock * 100) / 100;
-            console.log(`- Current Registered Stock: ${emptyBag.units}`);
-            console.log(`- Correct stock should be: ${correctStock}`);
-            if (emptyBag.units !== correctStock) {
-                console.log(`- UPDATING empty bag product "${emptyBag.name}" units to ${correctStock}...`);
-                yield productModel_1.Product.findByIdAndUpdate(emptyBagId, { units: correctStock });
-                console.log(`- UPDATE complete!`);
-            }
-            else {
-                console.log(`- Empty bag stock is already correct!`);
             }
         }
-        console.log('\nEmpty bags reconciliation complete');
+        // Calculate total Empty Sacks sold
+        const transactions = yield transactionModel_1.Transaction.find({
+            isProfit: true,
+            status: true,
+            $or: [
+                { 'cartProducts._id': emptySackId },
+                { 'product._id': emptySackId },
+            ],
+        });
+        let totalSoldBags = 0;
+        transactions.forEach((t) => {
+            if (Array.isArray(t.cartProducts)) {
+                t.cartProducts.forEach((p) => {
+                    if (p._id.toString() === emptySackId) {
+                        totalSoldBags += Number(p.cartUnits || 0) * Number(p.unitPerPurchase || 1);
+                    }
+                });
+            }
+            if (t.product && t.product._id && t.product._id.toString() === emptySackId) {
+                totalSoldBags += Number(t.product.cartUnits || 0) * Number(t.product.unitPerPurchase || 1);
+            }
+        });
+        const correctStock = Math.max(0, Math.round((totalExpectedBags - totalSoldBags) * 100) / 100);
+        console.log(`Reconciling "${emptySack.name}" (${emptySackId}): expected=${totalExpectedBags}, sold=${totalSoldBags}, current=${emptySack.units}, target=${correctStock}`);
+        yield productModel_1.Product.findByIdAndUpdate(emptySackId, {
+            units: correctStock,
+            isSelling: true,
+            isProducing: true,
+        });
+        console.log('Empty bags reconciliation complete');
         yield mongoose_1.default.disconnect();
     });
 }
-reconcileEmptyBags().catch(err => {
+reconcileEmptyBags().catch((err) => {
     console.error(err);
     process.exit(1);
 });
