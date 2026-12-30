@@ -16,10 +16,24 @@ export const purchaseProducts = async (req: Request, res: Response) => {
     const product = req.body.product
     const parsedCartUnits = Number(product.cartUnits) || 0;
     const parsedUnitPerPurchase = Number(product.unitPerPurchase) || 1;
+    const addedUnits = parsedCartUnits * parsedUnitPerPurchase;
+    const dbProduct = await Product.findById(product._id)
+    const previousStock = Number(dbProduct?.units ?? product.units) || 0
+    const currentStock = previousStock + addedUnits
+
     await Product.findByIdAndUpdate(product._id, {
-      $inc: { units: parsedCartUnits * parsedUnitPerPurchase },
+      $inc: { units: addedUnits },
     })
+
+    req.body.product = {
+      ...product,
+      units: previousStock,
+      previousStock,
+      currentStock,
+    }
     await Transaction.create(req.body)
+
+    io.emit('stock_update', { products: await Product.find() })
 
     const result = await queryData<IProduct>(Product, req)
 
@@ -166,6 +180,11 @@ export const createTrasanction = async (req: Request, res: Response) => {
             })
           }
         }
+        // Record current stock snapshot for pending booking (not deducted until approved)
+        const currentDbUnits = Number(product.units) || 0
+        cartItem.units = currentDbUnits
+        cartItem.previousStock = currentDbUnits
+        cartItem.currentStock = currentDbUnits
       }
 
       req.body.status = false
@@ -232,12 +251,25 @@ export const createTrasanction = async (req: Request, res: Response) => {
         })
       }
 
+      const runningStockMap = new Map<string, number>()
+      for (const dbProd of dbProducts) {
+        runningStockMap.set(dbProd._id.toString(), Number(dbProd.units) || 0)
+      }
+
       for (const cartItem of cartProducts) {
         const parsedCartUnits = Number(cartItem.cartUnits) || 0
         const parsedUnitPerPurchase = Number(cartItem.unitPerPurchase) || 1
         const amountToDeduct = parsedCartUnits * parsedUnitPerPurchase
+        const prodKey = String(cartItem._id)
+        const prevStock = runningStockMap.get(prodKey) ?? (Number(cartItem.units) || 0)
+        const currStock = Math.max(0, prevStock - amountToDeduct)
+        cartItem.units = prevStock
+        cartItem.previousStock = prevStock
+        cartItem.currentStock = currStock
+        runningStockMap.set(prodKey, currStock)
+
         const deductions = await deductFromPenDistributions(
-          String(cartItem._id),
+          prodKey,
           amountToDeduct,
           cartItem.penId,
           cartItem.pen
@@ -459,6 +491,10 @@ export const updateTransaction = async (req: Request, res: Response) => {
             } else if (amountChange > 0) {
               await restoreToPenDistributions(String(newItem._id), amountChange, (oldItem as any).penDeductions)
             }
+
+            const basePrevStock = Number((oldItem as any).previousStock ?? oldItem.units) || 0
+            newItem.previousStock = basePrevStock
+            newItem.currentStock = Math.max(0, basePrevStock - parsedNewCartUnits * parsedUnitPerPurchase)
           }
         }
       }
@@ -495,6 +531,10 @@ export const updateTransaction = async (req: Request, res: Response) => {
           await Product.findByIdAndUpdate(newProduct._id, {
             $inc: { units: amountChange },
           })
+
+          const basePrevStock = Number((oldProduct as any).previousStock ?? oldProduct.units) || 0
+          newProduct.previousStock = basePrevStock
+          newProduct.currentStock = basePrevStock + parsedNewCartUnits * parsedUnitPerPurchase
         }
       }
       req.body.product = newProduct
@@ -560,13 +600,26 @@ export const updateTransaction = async (req: Request, res: Response) => {
             })
           }
 
+          const approvalStockMap = new Map<string, number>()
+          for (const dbProd of currentProducts) {
+            approvalStockMap.set(dbProd._id.toString(), Number(dbProd.units) || 0)
+          }
+
           const updatedCartItems = cartItems.map((item: any) => ({ ...item }))
           for (const cartItem of updatedCartItems) {
             const parsedCartUnits = Number(cartItem.cartUnits) || 0
             const parsedUnitPerPurchase = Number(cartItem.unitPerPurchase) || 1
             const amountToDeduct = parsedCartUnits * parsedUnitPerPurchase
+            const prodKey = String(cartItem._id)
+            const prevStock = approvalStockMap.get(prodKey) ?? (Number(cartItem.units) || 0)
+            const currStock = Math.max(0, prevStock - amountToDeduct)
+            cartItem.units = prevStock
+            cartItem.previousStock = prevStock
+            cartItem.currentStock = currStock
+            approvalStockMap.set(prodKey, currStock)
+
             const deductions = await deductFromPenDistributions(
-              String(cartItem._id),
+              prodKey,
               amountToDeduct,
               cartItem.penId,
               cartItem.pen
@@ -580,19 +633,27 @@ export const updateTransaction = async (req: Request, res: Response) => {
       } else {
         // Reversing from approved to pending: restore the units back to stock
         const cartItems = oldTransaction.cartProducts || []
-        for (const item of cartItems) {
+        const updatedCartItems = cartItems.map((item: any) => ({ ...item }))
+        for (const item of updatedCartItems) {
           const parsedCartUnits = Number(item.cartUnits) || 0
           const parsedUnitPerPurchase = Number(item.unitPerPurchase) || 1
           const amountToRestore = parsedCartUnits * parsedUnitPerPurchase
-          await Product.findByIdAndUpdate(item._id, {
-            $inc: { units: amountToRestore },
-          })
+          const updatedProd = await Product.findByIdAndUpdate(
+            item._id,
+            { $inc: { units: amountToRestore } },
+            { new: true }
+          )
+          const restoredStock = Number(updatedProd?.units ?? item.previousStock ?? item.units) || 0
+          item.units = restoredStock
+          item.previousStock = restoredStock
+          item.currentStock = restoredStock
           await restoreToPenDistributions(
             String(item._id),
             amountToRestore,
             (item as any).penDeductions
           )
         }
+        req.body.cartProducts = updatedCartItems
       }
     }
 

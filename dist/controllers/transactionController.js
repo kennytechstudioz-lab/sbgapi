@@ -24,14 +24,22 @@ const sendNotification_1 = require("../utils/sendNotification");
 const app_1 = require("../app");
 const penDistribution_1 = require("../utils/penDistribution");
 const purchaseProducts = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    var _a;
     try {
         const product = req.body.product;
         const parsedCartUnits = Number(product.cartUnits) || 0;
         const parsedUnitPerPurchase = Number(product.unitPerPurchase) || 1;
+        const addedUnits = parsedCartUnits * parsedUnitPerPurchase;
+        const dbProduct = yield productModel_1.Product.findById(product._id);
+        const previousStock = Number((_a = dbProduct === null || dbProduct === void 0 ? void 0 : dbProduct.units) !== null && _a !== void 0 ? _a : product.units) || 0;
+        const currentStock = previousStock + addedUnits;
         yield productModel_1.Product.findByIdAndUpdate(product._id, {
-            $inc: { units: parsedCartUnits * parsedUnitPerPurchase },
+            $inc: { units: addedUnits },
         });
+        req.body.product = Object.assign(Object.assign({}, product), { units: previousStock, previousStock,
+            currentStock });
         yield transactionModel_1.Transaction.create(req.body);
+        app_1.io.emit('stock_update', { products: yield productModel_1.Product.find() });
         const result = yield (0, query_1.queryData)(productModel_1.Product, req);
         res.status(200).json({
             message: 'Product purchase has been successfully recorded.',
@@ -78,6 +86,7 @@ const updatePartPayment = (req, res) => __awaiter(void 0, void 0, void 0, functi
 });
 exports.updatePartPayment = updatePartPayment;
 const createTrasanction = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    var _a;
     try {
         const uploadedFiles = yield (0, fileUpload_1.uploadFilesToS3)(req);
         uploadedFiles.forEach((file) => {
@@ -160,6 +169,11 @@ const createTrasanction = (req, res) => __awaiter(void 0, void 0, void 0, functi
                         });
                     }
                 }
+                // Record current stock snapshot for pending booking (not deducted until approved)
+                const currentDbUnits = Number(product.units) || 0;
+                cartItem.units = currentDbUnits;
+                cartItem.previousStock = currentDbUnits;
+                cartItem.currentStock = currentDbUnits;
             }
             req.body.status = false;
         }
@@ -217,11 +231,22 @@ const createTrasanction = (req, res) => __awaiter(void 0, void 0, void 0, functi
                     message: 'Some items could not be processed due to insufficient stock. Please refresh and try again.',
                 });
             }
+            const runningStockMap = new Map();
+            for (const dbProd of dbProducts) {
+                runningStockMap.set(dbProd._id.toString(), Number(dbProd.units) || 0);
+            }
             for (const cartItem of cartProducts) {
                 const parsedCartUnits = Number(cartItem.cartUnits) || 0;
                 const parsedUnitPerPurchase = Number(cartItem.unitPerPurchase) || 1;
                 const amountToDeduct = parsedCartUnits * parsedUnitPerPurchase;
-                const deductions = yield (0, penDistribution_1.deductFromPenDistributions)(String(cartItem._id), amountToDeduct, cartItem.penId, cartItem.pen);
+                const prodKey = String(cartItem._id);
+                const prevStock = (_a = runningStockMap.get(prodKey)) !== null && _a !== void 0 ? _a : (Number(cartItem.units) || 0);
+                const currStock = Math.max(0, prevStock - amountToDeduct);
+                cartItem.units = prevStock;
+                cartItem.previousStock = prevStock;
+                cartItem.currentStock = currStock;
+                runningStockMap.set(prodKey, currStock);
+                const deductions = yield (0, penDistribution_1.deductFromPenDistributions)(prodKey, amountToDeduct, cartItem.penId, cartItem.pen);
                 if (deductions.length > 0) {
                     cartItem.penDeductions = deductions;
                 }
@@ -367,6 +392,7 @@ const getTransactions = (req, res) => __awaiter(void 0, void 0, void 0, function
 });
 exports.getTransactions = getTransactions;
 const updateTransaction = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    var _a, _b, _c, _d, _e;
     try {
         const oldTransaction = yield transactionModel_1.Transaction.findById(req.params.id);
         if (!oldTransaction) {
@@ -408,6 +434,9 @@ const updateTransaction = (req, res) => __awaiter(void 0, void 0, void 0, functi
                         else if (amountChange > 0) {
                             yield (0, penDistribution_1.restoreToPenDistributions)(String(newItem._id), amountChange, oldItem.penDeductions);
                         }
+                        const basePrevStock = Number((_a = oldItem.previousStock) !== null && _a !== void 0 ? _a : oldItem.units) || 0;
+                        newItem.previousStock = basePrevStock;
+                        newItem.currentStock = Math.max(0, basePrevStock - parsedNewCartUnits * parsedUnitPerPurchase);
                     }
                 }
             }
@@ -441,6 +470,9 @@ const updateTransaction = (req, res) => __awaiter(void 0, void 0, void 0, functi
                     yield productModel_1.Product.findByIdAndUpdate(newProduct._id, {
                         $inc: { units: amountChange },
                     });
+                    const basePrevStock = Number((_b = oldProduct.previousStock) !== null && _b !== void 0 ? _b : oldProduct.units) || 0;
+                    newProduct.previousStock = basePrevStock;
+                    newProduct.currentStock = basePrevStock + parsedNewCartUnits * parsedUnitPerPurchase;
                 }
             }
             req.body.product = newProduct;
@@ -492,12 +524,23 @@ const updateTransaction = (req, res) => __awaiter(void 0, void 0, void 0, functi
                             message: 'Some items could not be deducted due to concurrent inventory changes. Please refresh and try again.',
                         });
                     }
+                    const approvalStockMap = new Map();
+                    for (const dbProd of currentProducts) {
+                        approvalStockMap.set(dbProd._id.toString(), Number(dbProd.units) || 0);
+                    }
                     const updatedCartItems = cartItems.map((item) => (Object.assign({}, item)));
                     for (const cartItem of updatedCartItems) {
                         const parsedCartUnits = Number(cartItem.cartUnits) || 0;
                         const parsedUnitPerPurchase = Number(cartItem.unitPerPurchase) || 1;
                         const amountToDeduct = parsedCartUnits * parsedUnitPerPurchase;
-                        const deductions = yield (0, penDistribution_1.deductFromPenDistributions)(String(cartItem._id), amountToDeduct, cartItem.penId, cartItem.pen);
+                        const prodKey = String(cartItem._id);
+                        const prevStock = (_c = approvalStockMap.get(prodKey)) !== null && _c !== void 0 ? _c : (Number(cartItem.units) || 0);
+                        const currStock = Math.max(0, prevStock - amountToDeduct);
+                        cartItem.units = prevStock;
+                        cartItem.previousStock = prevStock;
+                        cartItem.currentStock = currStock;
+                        approvalStockMap.set(prodKey, currStock);
+                        const deductions = yield (0, penDistribution_1.deductFromPenDistributions)(prodKey, amountToDeduct, cartItem.penId, cartItem.pen);
                         if (deductions.length > 0) {
                             cartItem.penDeductions = deductions;
                         }
@@ -508,15 +551,19 @@ const updateTransaction = (req, res) => __awaiter(void 0, void 0, void 0, functi
             else {
                 // Reversing from approved to pending: restore the units back to stock
                 const cartItems = oldTransaction.cartProducts || [];
-                for (const item of cartItems) {
+                const updatedCartItems = cartItems.map((item) => (Object.assign({}, item)));
+                for (const item of updatedCartItems) {
                     const parsedCartUnits = Number(item.cartUnits) || 0;
                     const parsedUnitPerPurchase = Number(item.unitPerPurchase) || 1;
                     const amountToRestore = parsedCartUnits * parsedUnitPerPurchase;
-                    yield productModel_1.Product.findByIdAndUpdate(item._id, {
-                        $inc: { units: amountToRestore },
-                    });
+                    const updatedProd = yield productModel_1.Product.findByIdAndUpdate(item._id, { $inc: { units: amountToRestore } }, { new: true });
+                    const restoredStock = Number((_e = (_d = updatedProd === null || updatedProd === void 0 ? void 0 : updatedProd.units) !== null && _d !== void 0 ? _d : item.previousStock) !== null && _e !== void 0 ? _e : item.units) || 0;
+                    item.units = restoredStock;
+                    item.previousStock = restoredStock;
+                    item.currentStock = restoredStock;
                     yield (0, penDistribution_1.restoreToPenDistributions)(String(item._id), amountToRestore, item.penDeductions);
                 }
+                req.body.cartProducts = updatedCartItems;
             }
         }
         yield transactionModel_1.Transaction.findByIdAndUpdate(req.params.id, req.body);
